@@ -1,176 +1,116 @@
 # Amazon Inspector findings and SBOM export
 
-This Lambda requests Amazon Inspector findings reports and SBOM exports in
-multiple AWS accounts, then directs the reports to a shared S3 bucket encrypted
-with a customer-managed KMS key.
+This Lambda requests findings reports and SBOM exports in a management account
+and other AWS accounts. Amazon Inspector writes the exports to a shared S3
+bucket encrypted with a customer-managed KMS key.
 
-The account IDs and names are currently hardcoded in `lambda.py`. Replace the
-placeholder values before deploying.
+The examples use the `ap-southeast-1` Region and the
+`InspectorExportLambdaRole` role name. Replace every `<...>` token in the
+policies, `.env`, and `lambda.py` with the actual value before applying or
+deploying them:
 
-## AWS resources
+| Placeholder | Replace with |
+| --- | --- |
+| `<MANAGEMENT_ACCOUNT_ID>` | 12-digit AWS account ID that owns the Lambda, bucket, and KMS key |
+| `<TARGET_ACCOUNT_ID>` | 12-digit app account ID to export from; add one entry per additional account |
+| `<REPORT_BUCKET>` | Actual shared S3 bucket name |
+| `<KMS_KEY_ID>` | KMS key ID (not the full ARN) |
 
-The setup uses:
+For example, the bucket name may follow the pattern
+`mgmt-share-bucket-<MANAGEMENT_ACCOUNT_ID>-ap-southeast-1-an`. IAM and resource
+policies containing placeholders are templates, not ready-to-apply policies.
 
-- A Lambda function in a central/delegated account.
-- A same-named IAM target role in every account listed in `lambda.py`.
-- Amazon Inspector enabled and scanning resources in each target account and
-  the configured Region.
-- A shared S3 bucket and customer-managed symmetric KMS key in that same
-  Region.
+## Setup steps
 
-The S3 bucket policy and KMS key policy must allow the Amazon Inspector service
-principal to write and encrypt reports. The example policies below are for
-commercial AWS partitions (`arn:aws`). Adjust the partition and service
-principal for other partitions or manually enabled Regions.
+### 1. Create the shared S3 bucket and KMS key
 
-## 1. Configure the Lambda execution role
+In the management account and `ap-southeast-1`:
 
-Create or use an IAM role trusted by `lambda.amazonaws.com`. Attach the
-standard Lambda logging permissions (for example,
-`service-role/AWSLambdaBasicExecutionRole`) and allow it to assume the target
-role in every configured account:
+1. Create the S3 bucket, then replace `<REPORT_BUCKET>` in
+   `s3-bucket-policy.json`, `management-role-policy-01.json`, and
+   `target-role-policy.json`.
+2. Create or select a customer-managed **symmetric** KMS key in
+   `ap-southeast-1`. Replace `<KMS_KEY_ID>` and
+   `<MANAGEMENT_ACCOUNT_ID>` in the key ARN in the two IAM policy files.
+3. Replace the account ID placeholders in `kms-key-policy.json`. Apply that
+   policy to the key, preserving the key administrator/root permissions that
+   your account requires.
+4. Replace the placeholders in `s3-bucket-policy.json` and attach the policy
+   to the bucket, merging it with any existing bucket policy.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": "sts:AssumeRole",
-      "Resource": [
-        "arn:aws:iam::<MGMT_ACCOUNT_ID>:role/<TARGET_ROLE_NAME>",
-        "arn:aws:iam::<DEV_ACCOUNT_ID>:role/<TARGET_ROLE_NAME>"
-      ]
-    }
-  ]
-}
-```
+The S3 policy permits Inspector to write exports for the listed accounts and
+allows the target account to list and read objects under
+`inspector-findings-export/`. The KMS key policy permits Inspector to use the
+key for those exports and delegates decrypt access to the target account;
+`target-role-policy.json` supplies the target role's corresponding identity
+permissions.
 
-Keep the account IDs in this policy consistent with the account map in
-`lambda.py`.
+### 2. Create the target role in each app account
 
-## 2. Create a target role in each account
+In every account other than the management account:
 
-Create the same IAM role name in every target account. Set its trust policy to
-allow the Lambda execution role to assume it. Replace the principal with the
-execution role ARN:
+1. Create an IAM role named `InspectorExportLambdaRole`.
+2. Replace `<MANAGEMENT_ACCOUNT_ID>` in `target-role-trust-policy.json` and set
+   it as the role's trust policy. It allows the management account's
+   `InspectorExportLambdaRole` to assume this target role.
+3. Replace `<REPORT_BUCKET>`, `<MANAGEMENT_ACCOUNT_ID>`, and `<KMS_KEY_ID>` in
+   `target-role-policy.json`, then attach it to the role. It includes the
+   Inspector API permissions required to request and check exports, along
+   with S3 read and KMS decrypt permissions for the shared reports.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "AWS": "arn:aws:iam::<LAMBDA_ACCOUNT_ID>:role/<LAMBDA_EXECUTION_ROLE_NAME>"
-      },
-      "Action": "sts:AssumeRole"
-    }
-  ]
-}
-```
+Use the same role name in each target account. For additional app accounts,
+repeat this step with that account's ID and add its entry to `lambda.py`, the
+management assume-role policy, the S3 policy, and the KMS policy.
 
-Attach this permissions policy to each target role. It covers the API actions
-used by the Lambda for findings export, SBOM export, and status checks:
+### 3. Create the Lambda execution role in the management account
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "inspector2:ListFindings",
-        "inspector2:CreateFindingsReport",
-        "inspector2:GetFindingsReportStatus",
-        "inspector2:CreateSbomExport",
-        "inspector2:GetSbomExport"
-      ],
-      "Resource": "*"
-    }
-  ]
-}
-```
+In the management account, create an IAM role also named
+`InspectorExportLambdaRole`:
 
-The target role name must be identical across the accounts because the Lambda
-constructs each role ARN as
-`arn:aws:iam::<account-id>:role/<TARGET_ROLE_NAME>`.
+1. Set `management-role-trust-policy.json` as its trust policy. This permits
+   the Lambda service to assume the role.
+2. Attach the AWS managed policy `AWSLambdaBasicExecutionRole` for CloudWatch
+   Logs.
+3. Replace the placeholders in `management-role-policy-01.json` and attach it.
+   This grants the management-account Inspector API and shared-report access.
+4. Replace `<TARGET_ACCOUNT_ID>` in `management-role-policy-02.json` and attach
+   it. This grants `sts:AssumeRole` on the target account's
+   `InspectorExportLambdaRole`. Add one resource ARN for each target account.
 
-## 3. Configure the shared S3 bucket
+The Lambda uses this execution role directly for the management account and
+assumes the same-named role in each target account.
 
-Create the bucket in the same Region as Inspector and the KMS key. The current
-[`s3-bucket-policy.json`](./s3-bucket-policy.json) is configured for
-`us-east-1`. Replace `<REPORT_BUCKET>`, `<mgmt-account-id>`, and
-`<dev-account-id>`, then attach the policy to the bucket, merging its
-statements with any existing bucket policy.
+### 4. Configure and deploy the Lambda
 
-The policy:
+Deploy `lambda.py` as a Python Lambda function with handler
+`lambda.lambda_handler`. The Lambda execution role must be the management role
+created in step 3. Set the function timeout to **5 minutes (300 seconds)**.
 
-- Allows the Inspector service principal to write reports for the listed
-  source accounts and Region.
-- Requires TLS and server-side encryption with AWS KMS for object uploads.
-- Allows the dev account to list and read objects under `inspector-reports/`.
+Set these Lambda environment variables:
 
-The consumer read permission is limited to the `inspector-reports/` prefix,
-which matches the Lambda's default `REPORT_PREFIX`. If you choose a different
-prefix, update both the dev-account read statements in `s3-bucket-policy.json`
-and the resource/prefix in `target-role-policy.json`.
+| Variable | Value |
+| --- | --- |
+| `INSPECTOR_REGION` | `ap-southeast-1` |
+| `KMS_KEY_ARN` | `arn:aws:kms:ap-southeast-1:<MANAGEMENT_ACCOUNT_ID>:key/<KMS_KEY_ID>` |
+| `REPORT_BUCKET` | The shared bucket name |
+| `REPORT_PREFIX` | `inspector-findings-export` |
+| `TARGET_ROLE_NAME` | `InspectorExportLambdaRole` |
+| `SBOM_FORMAT` | Optional: `CYCLONEDX_1_4` (default) or `SPDX_2_3` |
 
-If the bucket is in a different account from a target account, the bucket owner
-must attach this policy. The report is written under:
+Replace the account IDs in the `accounts` dictionary in `lambda.py`. Include
+the management account and every target account, with a folder label for each.
+The IDs must match those used in the IAM, bucket, and KMS policies. For a ZIP
+deployment, package `lambda.py` and set the handler to `lambda.lambda_handler`;
+the Lambda Python runtime supplies boto3. The included Dockerfile can also be
+used to build a Lambda container image.
 
-```text
-s3://<REPORT_BUCKET>/<REPORT_PREFIX>/<findings|sboms>/<yy-mm-dd>/<account-name>/
-```
+The `.env` file contains the same runtime settings as a local template.
+Replace its placeholders before using it with `compose.yaml`.
 
-Inspector chooses the report object's filename.
-
-## 4. Configure the KMS key
-
-Create or select a **customer-managed symmetric encryption key** in the same
-Region as the bucket. The current
-[`kms-key-policy.json`](./kms-key-policy.json) is configured for `us-east-1`.
-Replace `<mgmt-account-id>` and `<dev-account-id>`, then apply the policy to
-the key. Preserve the existing key-administrator/root permissions when
-updating a key policy.
-
-The key policy allows Inspector to encrypt exports from the listed accounts
-and allows the dev account to decrypt exports. Its cross-account decrypt
-permission works together with the identity policy in
-[`target-role-policy.json`](./target-role-policy.json); attach that identity
-policy to the dev-account role or users that need to download reports. Replace
-the bucket and KMS key ARN placeholders in that file as well.
-
-These policies are separate:
-
-- `s3-bucket-policy.json` is attached to the shared S3 bucket.
-- `kms-key-policy.json` is attached to the customer-managed KMS key.
-- `target-role-policy.json` is an identity policy for report consumers; it
-  grants S3 list/read and KMS decrypt/describe access.
-- The Inspector API permissions from step 2 belong on each target role assumed
-  by the Lambda. They are not supplied by the consumer policy.
-
-## 5. Configure the Lambda
-
-Set these environment variables on the Lambda:
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `TARGET_ROLE_NAME` | Yes | Shared IAM target-role name in every target account. |
-| `INSPECTOR_REGION` | Yes | AWS Region where Inspector is enabled and where the bucket and KMS key are located. The current bucket/key policies use `us-east-1`. |
-| `REPORT_BUCKET` | Yes | Name of the shared S3 bucket. |
-| `KMS_KEY_ARN` | Yes | ARN of the customer-managed symmetric KMS key. |
-| `REPORT_PREFIX` | No | S3 key prefix; defaults to `inspector-reports`, matching the current consumer read policy. |
-| `SBOM_FORMAT` | No | `CYCLONEDX_1_4` (default) or `SPDX_2_3`. |
-
-Update the `accounts` dictionary in `lambda.py` with real 12-digit account IDs
-and desired folder names. The placeholder IDs (`000000000000` and
-`111111111111`) will not work in AWS.
-
-## 6. Invoke and check status
+### 5. Invoke and check exports
 
 An empty event requests both findings and SBOM exports for every configured
-account. To request just one report type:
+account. To request only one type:
 
 ```json
 {"report_type": "findings"}
@@ -180,31 +120,49 @@ account. To request just one report type:
 {"report_type": "sboms"}
 ```
 
-The response contains a `report_id` and `source_account` for each requested
-export. Use those values to check its status:
+The response includes a `report_id` and `source_account` for each request.
+Exports are asynchronous; a successful request means Inspector accepted it,
+not that the object is already in S3. Check an export's status with:
 
 ```json
 {
   "action": "status",
   "report_id": "<REPORT_ID>",
-  "account_id": "<ACCOUNT_ID>",
+  "account_id": "<TARGET_ACCOUNT_ID>",
   "report_type": "sboms"
 }
 ```
 
-For findings, set `report_type` to `findings` or omit it. Findings status
-checks use `GetFindingsReportStatus`; SBOM status checks use `GetSbomExport`.
-Exports are asynchronous. A successful request means Inspector accepted the
-request, not that the object is already available in S3.
+For findings, use `"report_type": "findings"` or omit `report_type`. Findings
+status uses `GetFindingsReportStatus`; SBOM status uses `GetSbomExport`.
+Export objects are written under:
+
+```text
+s3://<REPORT_BUCKET>/<REPORT_PREFIX>/<findings|sboms>/<yy-mm-dd>/<account-name>/
+```
+
+## Development
+
+Create a virtual environment and install the local dependency:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m py_compile lambda.py
+```
+
+On Windows, activate the environment with `.venv\Scripts\activate`.
 
 ## Notes
 
 - The Lambda currently requests active findings in CSV format.
-- Inspector permits only one findings report in progress per account. If a
-  request is rejected because another findings report is running, check or wait
-  for that report before retrying.
-- Amazon Inspector must be enabled and have supported resources under active
-  coverage in each target account and Region.
+- Amazon Inspector must be enabled in `ap-southeast-1` and have supported
+  resources under active coverage in each configured account.
+- Inspector allows only one findings report in progress per account. Check the
+  status of an existing report before retrying a rejected request.
+- The bucket, KMS key, and Inspector exports must use the same Region.
 - LocalStack can help test supporting services such as STS, S3, and KMS, but
   use AWS to verify actual Inspector findings and SBOM exports.
 
@@ -214,4 +172,3 @@ request, not that the object is already available in S3.
 - [Exporting SBOMs with Amazon Inspector](https://docs.aws.amazon.com/inspector/latest/user/sbom-export.html)
 - [CreateFindingsReport API](https://docs.aws.amazon.com/inspector/v2/APIReference/API_CreateFindingsReport.html)
 - [CreateSbomExport API](https://docs.aws.amazon.com/inspector/v2/APIReference/API_CreateSbomExport.html)
- 
